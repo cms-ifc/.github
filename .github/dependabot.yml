@@ -1,0 +1,11 @@
+version: 2
+
+# `cooldown` retrasa 7 días las versiones recién publicadas: la mayoría de
+# publicaciones maliciosas se detectan y retiran en las primeras horas.
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
