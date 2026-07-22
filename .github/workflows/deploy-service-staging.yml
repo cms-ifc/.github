@@ -1,0 +1,484 @@
+name: Desplegar servicio a staging (reusable)
+
+# Reusable workflow invocado por cms-ifc/api y cms-ifc/web al hacer push a la
+# rama de staging. Construye la imagen del servicio, la publica en ECR con el
+# tag inmutable `staging-<sha>` y luego, vía SSM RunCommand sobre el EC2 de
+# staging, actualiza /opt/trackandtrace/.env.staging y hace `docker compose
+# up -d` del servicio. Sondea la salud del contenedor, replica los metadatos
+# del despliegue en S3 (opcional) y notifica a Slack (opcional).
+#
+# Permisos que debe declarar el caller: id-token: write, contents: read.
+# Secretos del caller:  AWS_ROLE_ARN.  Opcionales: SLACK_WEBHOOK_URL, NUGET_GITHUB_TOKEN.
+# Variables del caller: AWS_REGION, EC2_INSTANCE_ID_STAGING.
+#                       Opcionales: ECR_REGISTRY, DEPLOY_BUCKET.
+#
+# Este repositorio es PÚBLICO: aquí no se escribe ningún id de cuenta AWS, ARN,
+# id de instancia, IP ni hostname. Todo eso llega por `secrets.*` (el ARN del
+# rol) o por `vars.*` (región, instancia, registro, bucket). El registro ECR, si
+# no se declara, se deduce de la cuenta que el propio OIDC acaba de asumir.
+#
+# Con `run-migrations: true` se aplican las migraciones de EF Core antes de
+# levantar el contenedor. La imagen debe traer un bundle autocontenido en
+# `/app/efbundle/efbundle` — el repo de la API lo hornea con `dotnet ef
+# migrations bundle` en su Dockerfile. El bundle corre en un contenedor de un
+# solo uso que comparte el network namespace de `trackandtrace_staging_db`,
+# así que alcanza Postgres por localhost. Las credenciales de base de datos se
+# leen de AWS Secrets Manager (`TrackAndTrace-Staging-Db-Password`) desde el
+# propio EC2 — nunca viajan en el payload de SSM.
+
+on:
+  workflow_call:
+    inputs:
+      service:
+        description: "Nombre corto del servicio (api | web). Determina por convención el repo ECR, el servicio de compose, el nombre del contenedor y la variable de entorno."
+        required: true
+        type: string
+      dockerfile:
+        description: "Ruta del Dockerfile dentro del repo que invoca."
+        required: true
+        type: string
+      build-context:
+        description: "Contexto de build de Docker (por defecto la raíz del repo que invoca)."
+        required: false
+        type: string
+        default: "."
+      build-args:
+        description: "Pares --build-arg KEY=VALUE separados por saltos de línea."
+        required: false
+        type: string
+        default: ""
+      run-migrations:
+        description: "Aplicar el bundle de migraciones de EF Core (la imagen debe incluir /app/efbundle/efbundle). Solo para el servicio api."
+        required: false
+        type: boolean
+        default: false
+      migration-db-container:
+        description: "Nombre del contenedor de Postgres al que debe conectarse el bundle. El runner de migraciones comparte su network namespace."
+        required: false
+        type: string
+        default: "trackandtrace_staging_db"
+      migration-db-password-secret:
+        description: "Id del secreto de AWS Secrets Manager con la contraseña de base de datos que usa el bundle."
+        required: false
+        type: string
+        default: "TrackAndTrace-Staging-Db-Password"
+      migration-conn-template:
+        description: "Plantilla de cadena de conexión para el bundle. Debe contener `{password}`, que se sustituye en tiempo de ejecución por el valor de `migration-db-password-secret`. El host siempre es `localhost` porque el runner de migraciones vive en el network namespace del contenedor de base de datos."
+        required: false
+        type: string
+        default: "Host=localhost;Port=5432;Database=trackandtrace_staging;Username=trackandtrace_admin;Password={password}"
+      aws-region:
+        description: "Región AWS. Si se deja vacía se usa la variable de repositorio AWS_REGION."
+        required: false
+        type: string
+        default: ""
+      ecr-registry:
+        description: "Host del registro ECR. Si se deja vacío se usa la variable de repositorio ECR_REGISTRY y, si tampoco existe, el registro de la cuenta que asumió el rol por OIDC."
+        required: false
+        type: string
+        default: ""
+    secrets:
+      AWS_ROLE_ARN:
+        required: true
+      SLACK_WEBHOOK_URL:
+        required: false
+      NUGET_GITHUB_TOKEN:
+        required: false
+
+concurrency:
+  group: deploy-staging-${{ inputs.service }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-push:
+    name: Construir y publicar la imagen de ${{ inputs.service }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      AWS_REGION: ${{ inputs.aws-region != '' && inputs.aws-region || vars.AWS_REGION }}
+    outputs:
+      image_uri: ${{ steps.image.outputs.uri }}
+    steps:
+      - name: Validar configuración
+        run: |
+          if [ -z "${AWS_REGION:-}" ]; then
+            echo "::error::falta la región: define vars.AWS_REGION en el repo que invoca o pasa el input aws-region"
+            exit 1
+          fi
+
+      - name: Checkout del repo que invoca
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Configurar credenciales AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@99214aa6889fcddfa57764031d71add364327e59 # v6.1.3
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login en ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@fa648b43de3d4d023bcb3f89ed6940096949c419 # v2
+
+      - name: Resolver el registro ECR
+        id: registry
+        # El host del registro lleva dentro el id de cuenta, así que no puede
+        # estar escrito en este repo público. Orden de resolución: input
+        # explícito, variable de repositorio, y si no, lo que devuelve el login
+        # de ECR para la cuenta que el OIDC acaba de asumir.
+        env:
+          INPUT_REGISTRY: ${{ inputs.ecr-registry }}
+          VAR_REGISTRY: ${{ vars.ECR_REGISTRY }}
+          LOGIN_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+        run: |
+          set -euo pipefail
+          REGISTRY="${INPUT_REGISTRY:-}"
+          [ -n "$REGISTRY" ] || REGISTRY="${VAR_REGISTRY:-}"
+          [ -n "$REGISTRY" ] || REGISTRY="${LOGIN_REGISTRY:-}"
+          if [ -z "$REGISTRY" ]; then
+            echo "::error::no se pudo resolver el registro ECR (input ecr-registry, vars.ECR_REGISTRY ni salida del login)"
+            exit 1
+          fi
+          echo "value=${REGISTRY}" >> "$GITHUB_OUTPUT"
+
+      - name: Configurar Docker Buildx
+        uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+
+      - name: Construir y publicar
+        uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
+        with:
+          context: ${{ inputs.build-context }}
+          file: ${{ inputs.dockerfile }}
+          push: true
+          build-args: ${{ inputs.build-args }}
+          secrets: |
+            NUGET_GITHUB_TOKEN=${{ secrets.NUGET_GITHUB_TOKEN }}
+          # El repo ECR es INMUTABLE: solo el tag fijado al sha, sin
+          # staging-latest y sin buildcache en modo registry. La caché de capas
+          # usa la caché de GitHub Actions (gratuita, separada de ECR).
+          tags: ${{ steps.registry.outputs.value }}/trackandtrace/${{ inputs.service }}:staging-${{ github.sha }}
+          cache-from: type=gha,scope=staging-${{ inputs.service }}
+          cache-to: type=gha,scope=staging-${{ inputs.service }},mode=max
+
+      - name: Exponer la URI de la imagen
+        id: image
+        env:
+          REGISTRY: ${{ steps.registry.outputs.value }}
+          SERVICE: ${{ inputs.service }}
+        run: |
+          URI="${REGISTRY}/trackandtrace/${SERVICE}:staging-${GITHUB_SHA}"
+          echo "uri=${URI}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### imagen de ${SERVICE}"
+            echo "\`${URI}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: Desplegar ${{ inputs.service }} vía SSM
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    timeout-minutes: 20
+    environment: staging
+    env:
+      AWS_REGION: ${{ inputs.aws-region != '' && inputs.aws-region || vars.AWS_REGION }}
+    steps:
+      - name: Validar configuración
+        env:
+          INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID_STAGING }}
+        run: |
+          if [ -z "${AWS_REGION:-}" ]; then
+            echo "::error::falta la región: define vars.AWS_REGION en el repo que invoca o pasa el input aws-region"
+            exit 1
+          fi
+          if [ -z "${INSTANCE_ID:-}" ]; then
+            echo "::error::vars.EC2_INSTANCE_ID_STAGING no está definida en el repo que invoca"
+            exit 1
+          fi
+
+      - name: Configurar credenciales AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@99214aa6889fcddfa57764031d71add364327e59 # v6.1.3
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Aplicar migraciones de EF Core
+        if: inputs.run-migrations
+        env:
+          INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID_STAGING }}
+          IMAGE_URI: ${{ needs.build-and-push.outputs.image_uri }}
+          DB_CONTAINER: ${{ inputs.migration-db-container }}
+          DB_SECRET_ID: ${{ inputs.migration-db-password-secret }}
+          CONN_TEMPLATE: ${{ inputs.migration-conn-template }}
+        run: |
+          set -euo pipefail
+          # El host del registro es el primer segmento de la URI de la imagen;
+          # así no hace falta arrastrarlo como entrada aparte.
+          ECR_REGISTRY="${IMAGE_URI%%/*}"
+          echo "Aplicando migraciones desde ${IMAGE_URI} (db=${DB_CONTAINER}, secreto=${DB_SECRET_ID})"
+
+          # El bundle corre en un contenedor de un solo uso que comparte el
+          # network namespace del contenedor de base de datos, de modo que
+          # alcanza Postgres en localhost. La contraseña se resuelve desde AWS
+          # Secrets Manager en el propio EC2 (nunca vía payload de SSM), se
+          # sustituye en la plantilla de conexión y el resultado se pasa tanto
+          # como variable CONNECTIONSTRINGS__DATABASE (que exige el factory de
+          # diseño) como en el argumento --connection del bundle.
+          SCRIPT=$(cat <<EOF
+          set -euo pipefail
+          aws ecr get-login-password --region ${AWS_REGION} | sudo docker login --username AWS --password-stdin ${ECR_REGISTRY}
+          sudo docker pull ${IMAGE_URI}
+
+          DB_PASSWORD=\$(aws secretsmanager get-secret-value \\
+            --region ${AWS_REGION} \\
+            --secret-id ${DB_SECRET_ID} \\
+            --query SecretString --output text)
+          if [ -z "\$DB_PASSWORD" ]; then
+            echo "ERROR: contraseña vacía en Secrets Manager (${DB_SECRET_ID})"
+            exit 1
+          fi
+
+          if ! sudo docker inspect ${DB_CONTAINER} >/dev/null 2>&1; then
+            echo "ERROR: el contenedor ${DB_CONTAINER} no está corriendo"
+            exit 1
+          fi
+
+          # Sustituye el placeholder {password} de la plantilla. CONN_TEMPLATE
+          # lo expande el runner (heredoc); DB_PASSWORD, el EC2 (escapado).
+          CONN="${CONN_TEMPLATE//\{password\}/\$DB_PASSWORD}"
+
+          sudo docker run --rm \\
+            --network container:${DB_CONTAINER} \\
+            -e "CONNECTIONSTRINGS__DATABASE=\$CONN" \\
+            -e "ASPNETCORE_ENVIRONMENT=Staging" \\
+            --entrypoint /app/efbundle/efbundle \\
+            ${IMAGE_URI} \\
+            --connection "\$CONN"
+          echo "Migraciones aplicadas."
+          EOF
+          )
+          PARAMS=$(jq -nc --arg s "$SCRIPT" '{commands: [$s]}')
+
+          CMD_ID=$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --comment "Migrate ${GITHUB_SHA:0:12}" \
+            --timeout-seconds 600 \
+            --parameters "$PARAMS" \
+            --query 'Command.CommandId' --output text)
+          sleep 3
+
+          STATUS=Pending
+          for i in $(seq 1 60); do
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" \
+              --query 'Status' --output text 2>/dev/null || echo Pending)
+            case "$STATUS" in
+              Success) echo "migraciones ok"; break ;;
+              Failed|Cancelled|TimedOut)
+                echo "migraciones $STATUS — recuperando logs"
+                aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" \
+                  --query 'StandardOutputContent' --output text || true
+                echo "--- stderr ---"
+                aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" \
+                  --query 'StandardErrorContent' --output text || true
+                exit 1 ;;
+              *) echo "$i/60 status=$STATUS"; sleep 10 ;;
+            esac
+          done
+
+          if [ "$STATUS" != Success ]; then
+            echo "::error::el sondeo de las migraciones agotó el tiempo"
+            exit 1
+          fi
+
+      - name: Actualizar .env.staging y redesplegar
+        id: deploy
+        env:
+          INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID_STAGING }}
+          IMAGE_URI: ${{ needs.build-and-push.outputs.image_uri }}
+          SERVICE: ${{ inputs.service }}
+          GH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ECR_REGISTRY="${IMAGE_URI%%/*}"
+          ENV_VAR=$(printf '%s_IMAGE' "$SERVICE" | tr '[:lower:]' '[:upper:]')   # API_IMAGE | WEB_IMAGE
+          COMPOSE_SERVICE="staging-${SERVICE}"
+          echo "Desplegando ${IMAGE_URI} (${ENV_VAR}) en ${INSTANCE_ID}"
+
+          # El script remoto se arma como una sola cadena y se codifica a JSON
+          # con jq: más limpio que escapar comillas dobles en línea. Los
+          # secretos de ejecución (Jwt, SMTP, etc.) los lee la propia aplicación
+          # al arrancar desde AWS Secrets Manager (`TrackAndTrace-Staging-*`)
+          # con el SDK; no hace falta traerlos aquí en tiempo de despliegue.
+          SCRIPT=$(cat <<EOF
+          set -euo pipefail
+          ENV_FILE=/opt/trackandtrace/.env.staging
+          COMPOSE_FILE=/opt/trackandtrace/docker-compose.staging.server.yml
+          test -f "\$ENV_FILE" || { echo "falta \$ENV_FILE"; exit 1; }
+          test -f "\$COMPOSE_FILE" || { echo "falta \$COMPOSE_FILE"; exit 1; }
+          aws ecr get-login-password --region ${AWS_REGION} | docker login --username AWS --password-stdin ${ECR_REGISTRY}
+
+          sudo sed -i "s|^${ENV_VAR}=.*|${ENV_VAR}=${IMAGE_URI}|" "\$ENV_FILE"
+          grep "^${ENV_VAR}=" "\$ENV_FILE"
+
+          cd /opt/trackandtrace && sudo docker compose -f "\$COMPOSE_FILE" --env-file "\$ENV_FILE" pull ${COMPOSE_SERVICE}
+          cd /opt/trackandtrace && sudo docker compose -f "\$COMPOSE_FILE" --env-file "\$ENV_FILE" up -d ${COMPOSE_SERVICE}
+          sudo docker image prune -f --filter "until=72h" || true
+          EOF
+          )
+          PARAMS=$(jq -nc --arg s "$SCRIPT" '{commands: [$s]}')
+
+          CMD_ID=$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --comment "Deploy ${SERVICE} ${GH_SHA:0:12}" \
+            --timeout-seconds 600 \
+            --parameters "$PARAMS" \
+            --query 'Command.CommandId' --output text)
+          echo "command_id=${CMD_ID}" >> "$GITHUB_OUTPUT"
+          # El primer sondeo suele toparse con InvocationDoesNotExist mientras
+          # SSM registra la invocación.
+          sleep 3
+
+          STATUS=Pending
+          for i in $(seq 1 60); do
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" \
+              --query 'Status' --output text 2>/dev/null || echo Pending)
+            case "$STATUS" in
+              Success) echo "despliegue ok"; break ;;
+              Failed|Cancelled|TimedOut)
+                echo "despliegue $STATUS — recuperando logs"
+                aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" \
+                  --query 'StandardOutputContent' --output text || true
+                echo "--- stderr ---"
+                aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" \
+                  --query 'StandardErrorContent' --output text || true
+                exit 1 ;;
+              *) echo "$i/60 status=$STATUS"; sleep 10 ;;
+            esac
+          done
+
+          if [ "$STATUS" != Success ]; then
+            echo "::error::el sondeo del despliegue agotó el tiempo"
+            exit 1
+          fi
+
+      - name: Sondeo de salud
+        # TODO: comprobar que el sha de la imagen del contenedor en ejecución
+        # coincide con la URI desplegada; hoy solo se confirma que está vivo,
+        # no que la imagen nueva sea la activa.
+        env:
+          INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID_STAGING }}
+          SERVICE: ${{ inputs.service }}
+        run: |
+          set -euo pipefail
+          CONTAINER="trackandtrace_staging_${SERVICE}"
+          echo "Sondeando la salud de ${CONTAINER}..."
+
+          SCRIPT=$(cat <<EOF
+          set -euo pipefail
+          for i in \$(seq 1 30); do
+            STATE=\$(sudo docker inspect -f "{{.State.Health.Status}}" ${CONTAINER} 2>/dev/null || echo none)
+            if [ "\$STATE" = healthy ]; then echo HEALTHY; exit 0; fi
+            if [ "\$STATE" = unhealthy ]; then echo UNHEALTHY; sudo docker logs --tail 80 ${CONTAINER}; exit 1; fi
+            echo "\$i/30 health=\$STATE"; sleep 10
+          done
+          echo "el sondeo de salud agotó el tiempo"; sudo docker logs --tail 120 ${CONTAINER}; exit 1
+          EOF
+          )
+          PARAMS=$(jq -nc --arg s "$SCRIPT" '{commands: [$s]}')
+
+          CMD_ID=$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --timeout-seconds 360 \
+            --parameters "$PARAMS" \
+            --query 'Command.CommandId' --output text)
+          sleep 3
+
+          for i in $(seq 1 40); do
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" \
+              --query 'Status' --output text 2>/dev/null || echo Pending)
+            case "$STATUS" in
+              Success) echo "salud ok"; exit 0 ;;
+              Failed|Cancelled|TimedOut)
+                echo "salud $STATUS"
+                aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" \
+                  --query 'StandardOutputContent' --output text || true
+                exit 1 ;;
+              *) echo "$i/40 status=$STATUS"; sleep 10 ;;
+            esac
+          done
+          echo "::error::el sondeo de salud agotó el tiempo"
+          exit 1
+
+      - name: Registrar el despliegue
+        if: success()
+        env:
+          BUCKET_NAME: ${{ vars.DEPLOY_BUCKET }}
+          IMAGE_URI: ${{ needs.build-and-push.outputs.image_uri }}
+          SERVICE: ${{ inputs.service }}
+          ACTOR: ${{ github.actor }}
+          BRANCH: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "${BUCKET_NAME:-}" ]; then
+            echo "DEPLOY_BUCKET no está definida, se omite el registro de auditoría"
+            exit 0
+          fi
+          TIMESTAMP=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          SHORT_SHA="${SHA:0:7}"
+          JSON=$(jq -nc \
+            --arg env "staging" \
+            --arg service "$SERVICE" \
+            --arg sha "$SHA" \
+            --arg image "$IMAGE_URI" \
+            --arg version "$SHORT_SHA" \
+            --arg ts "$TIMESTAMP" \
+            --arg actor "$ACTOR" \
+            --arg branch "$BRANCH" \
+            --arg run "$RUN_URL" \
+            '{environment:$env, service:$service, sha:$sha, image:$image, version:$version, timestamp:$ts, actor:$actor, branch:$branch, workflow_run:$run}')
+          echo "$JSON" | aws s3 cp - "s3://${BUCKET_NAME}/deploy-status/staging-${SERVICE}.json"
+          echo "$JSON" | aws s3 cp - "s3://${BUCKET_NAME}/deploy-status/staging-${SERVICE}/history/${TIMESTAMP}.json"
+
+  notify:
+    name: Notificar a Slack
+    runs-on: ubuntu-latest
+    needs: [build-and-push, deploy]
+    timeout-minutes: 5
+    if: always()
+    steps:
+      - name: Comprobar el webhook de Slack
+        id: slack-check
+        env:
+          URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          if [ -n "${URL:-}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "SLACK_WEBHOOK_URL no está definida, se omite la notificación"
+          fi
+
+      - name: Enviar la notificación a Slack
+        if: steps.slack-check.outputs.enabled == 'true'
+        uses: slackapi/slack-github-action@45a88b9581bfab2566dc881e2cd66d334e621e2c # v3.0.3
+        with:
+          webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
+          webhook-type: incoming-webhook
+          payload: |
+            {
+              "text": "Despliegue de ${{ inputs.service }} a staging: ${{ needs.deploy.result }}",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*Despliegue de ${{ inputs.service }} a staging*\n*Estado:* ${{ needs.deploy.result }}\n*Imagen:* `${{ needs.build-and-push.outputs.image_uri }}`\n*Rama:* `${{ github.ref_name }}`\n*Actor:* ${{ github.actor }}"
+                  }
+                }
+              ]
+            }
